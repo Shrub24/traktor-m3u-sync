@@ -54,9 +54,7 @@ def _preview(
     lines = [
         f"{len(plan.files)} files · {plan.bytes:,} bytes",
         f"Audio: {plan.audio_reused} reused · {plan.audio_missing} missing"
-        f" · {plan.audio_changed} changed"
-        if name == "engine"
-        else "Includes rekordbox library and any changed assets",
+        f" · {plan.audio_changed} changed · {plan.audio_copied} copied on the stick",
     ]
     if name == "engine" and any(path.endswith("/m.db") for path in plan.files):
         lines.append("Publishes the Engine library database after assets.")

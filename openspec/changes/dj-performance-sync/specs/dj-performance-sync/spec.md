@@ -84,6 +84,10 @@ Decoding and re-encoding an Engine `beatData`, `quickCues` or `loops` blob SHALL
 - **WHEN** Engine delivery stops before its database is installed
 - **THEN** the stick keeps its previous working Engine library, and a retry reuses completed media
 
+#### Scenario: Audio already on the stick in another format
+- **WHEN** a format needs audio whose SHA-256 the stick already holds at another verified path
+- **THEN** push copies it on the device and checks the copy's hash, sending it only when the copy does not match
+
 #### Scenario: Interrupted Pioneer database switch
 - **WHEN** Pioneer delivery stops between database replacements
 - **THEN** a retry recognizes the partially installed set and finishes delivery without treating those replacements as player edits

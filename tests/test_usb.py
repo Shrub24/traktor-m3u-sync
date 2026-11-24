@@ -31,7 +31,9 @@ from traktor_m3u_sync.formats.engine.performance import (
     encode_quick_cues,
 )
 from traktor_m3u_sync.formats.engine.usb import DATABASE, EngineUsbError
+from traktor_m3u_sync.model.performance import Snapshot
 from traktor_m3u_sync.usb import generation
+from traktor_m3u_sync.usb import pioneer as pioneer_usb
 from traktor_m3u_sync.usb import sftp as delivery
 from traktor_m3u_sync.usb.generation import Entry, Generation
 from traktor_m3u_sync.usb.manager import Manager, marker
@@ -340,8 +342,10 @@ class _Socket(socket.socket):
 
 @pytest.fixture
 def stick(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[_Stick, Path]]:
-    def local_command(_: SFTPClient, command: str) -> str:
-        return subprocess.check_output(["sh", "-c", command], text=True)
+    def local_command(_: SFTPClient, command: str, stdin: bytes) -> str:
+        return subprocess.run(
+            ["sh", "-c", command], input=stdin, capture_output=True, check=True
+        ).stdout.decode()
 
     monkeypatch.setattr(delivery, "_remote_command", local_command)
     server_binary = os.environ.get("SFTP_SERVER")
@@ -491,6 +495,101 @@ def test_pioneer_refresh_preserves_edits_and_resumes_a_partial_database_switch(
     push(sftp, updated, state, apply=True)
     assert all((root / name).read_bytes() == updated.local(name).read_bytes() for name in DATABASES)
     assert push(sftp, updated, state, apply=True).files == ()
+
+
+def test_pioneer_audio_already_on_the_stick_is_copied_there_not_sent(
+    tmp_path: Path, stick: tuple[_Stick, Path]
+) -> None:
+    sftp, root = stick
+    stick_id = enter_stick(sftp, str(root), mark=True)
+    engine_audio = "Engine Library/Music/A/one.mp3"
+    (root / engine_audio).parent.mkdir(parents=True)
+    (root / engine_audio).write_bytes(b"one")
+    StickState(tmp_path / "state", stick_id).record(
+        "audio.json",
+        {
+            engine_audio: hashlib.sha256(b"one").hexdigest(),
+            "Engine Library/Music/stale.mp3": "0" * 64,
+        },
+    )
+    state = StickState(tmp_path / "state", stick_id, "pioneer")
+    path = generation.start(tmp_path / "pioneer")
+    files: dict[str, Entry] = {}
+    for name, data in (
+        ("Contents/A/one.mp3", b"one"),
+        ("Contents/B/two.mp3", b"two"),
+        *((database, database.encode()) for database in DATABASES),
+    ):
+        target = path / generation.TREE / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        media = target if name.startswith("Contents/") else None
+        files[name] = Entry(hashlib.sha256(data).hexdigest(), len(data), media)
+    built = generation.publish(path, files, DATABASES)
+
+    preview = push(sftp, built, state, apply=False)
+    assert (preview.audio_missing, preview.audio_copied) == (2, 1)
+    assert preview.bytes == 3 + sum(len(name) for name in DATABASES)
+    assert not (root / "Contents").exists()
+    push(sftp, built, state, apply=True)
+
+    assert (root / "Contents/A/one.mp3").read_bytes() == b"one"
+    assert (root / "Contents/B/two.mp3").read_bytes() == b"two"
+    assert "Contents/A/one.mp3" not in sftp.published
+    assert "Contents/B/two.mp3" in sftp.published
+    assert not list(root.rglob("*.part"))
+    assert push(sftp, built, state, apply=False).files == ()
+
+
+def test_pioneer_audio_is_delivered_as_media(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def helper(*args: str | Path) -> str:
+        work = Path(args[3])
+        for name in ("Contents/A/one.mp3", *DATABASES):
+            (work / name).parent.mkdir(parents=True, exist_ok=True)
+            (work / name).write_bytes(name.encode())
+        return ""
+
+    monkeypatch.setattr(pioneer_usb, "_helper", helper)
+
+    def dumps(_: object) -> str:
+        return "{}"
+
+    monkeypatch.setattr(pioneer_usb, "dumps", dumps)
+    path = tmp_path / "generation"
+    (path / generation.TREE).mkdir(parents=True)
+    built = pioneer_usb.assemble(cast(Snapshot, None), tmp_path, tmp_path / "out", path)
+    assert built.local("Contents/A/one.mp3") == built.tree / "Contents/A/one.mp3"
+    assert built.files["Contents/A/one.mp3"].source is not None
+    assert all(built.files[name].source is None for name in DATABASES)
+
+
+def test_a_stale_stick_copy_source_falls_back_to_sending(
+    tmp_path: Path, stick: tuple[_Stick, Path]
+) -> None:
+    sftp, root = stick
+    stick_id = enter_stick(sftp, str(root), mark=True)
+    (root / "Engine Library/Music").mkdir(parents=True)
+    (root / "Engine Library/Music/one.mp3").write_bytes(b"edited")
+    StickState(tmp_path / "state", stick_id).record(
+        "audio.json", {"Engine Library/Music/one.mp3": hashlib.sha256(b"one").hexdigest()}
+    )
+    state = StickState(tmp_path / "state", stick_id, "pioneer")
+    path = generation.start(tmp_path / "pioneer")
+    files: dict[str, Entry] = {}
+    for name, data in (("Contents/one.mp3", b"one"), *((d, d.encode()) for d in DATABASES)):
+        target = path / generation.TREE / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        media = target if name.startswith("Contents/") else None
+        files[name] = Entry(hashlib.sha256(data).hexdigest(), len(data), media)
+    built = generation.publish(path, files, DATABASES)
+
+    push(sftp, built, state, apply=True)
+    assert (root / "Contents/one.mp3").read_bytes() == b"one"
+    assert "Contents/one.mp3" in sftp.published
+    assert not list(root.rglob("*.part"))
 
 
 def test_each_stick_gets_its_own_identity_and_delivery(
@@ -674,7 +773,7 @@ def test_review_and_approve_an_unmarked_stick(
     assert not (root / MARKER).exists()
     assert database.read_bytes() == original
 
-    def forbidden_scan(_: SFTPClient, __: str) -> str:
+    def forbidden_scan(_: SFTPClient, __: str, ___: bytes) -> str:
         pytest.fail("push did not reuse the audio hashes")
 
     with monkeypatch.context() as patch:

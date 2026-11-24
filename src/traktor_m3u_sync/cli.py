@@ -373,7 +373,8 @@ def usb_push(
                     if name == "engine":
                         typer.echo(
                             f"Audio: {result.audio_reused} verified/reused, "
-                            f"{result.audio_missing} missing, {result.audio_changed} changed"
+                            f"{result.audio_missing} missing, {result.audio_changed} changed, "
+                            f"{result.audio_copied} copied on the stick"
                         )
                     typer.echo(
                         f"SUMMARY format={name} files={len(result.files)} bytes={result.bytes} "

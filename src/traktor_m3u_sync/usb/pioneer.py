@@ -113,10 +113,11 @@ def _files(work: Path, tree: Path, hashes: HashCache) -> dict[str, Entry]:
                 # rbxport replaces staged audio by rename, leaving linked generations intact.
                 os.link(source, target)
                 digest, size = hashes.sha256(source)
+                files[relative.as_posix()] = Entry(digest, size, target)
             else:
                 shutil.copy2(source, target)
                 digest, size = generation.file_sha256(target), target.stat().st_size
-            files[relative.as_posix()] = Entry(digest, size)
+                files[relative.as_posix()] = Entry(digest, size)
     if not all(name in files for name in DATABASES):
         raise generation.GenerationError("Pioneer export is missing library files")
     return files

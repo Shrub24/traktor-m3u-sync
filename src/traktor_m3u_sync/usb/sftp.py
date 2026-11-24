@@ -12,13 +12,11 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import stat
 import uuid
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from itertools import batched
 from pathlib import Path, PurePosixPath
 from typing import cast
 
@@ -43,6 +41,7 @@ class PushResult:
     audio_reused: int
     audio_missing: int
     audio_changed: int
+    audio_copied: int
 
 
 @dataclass(frozen=True)
@@ -56,7 +55,8 @@ class StickState:
     """What was installed on one stick, plus every database delivered to or pulled from it."""
 
     def __init__(self, state_dir: Path, stick: uuid.UUID | None, format: str = "engine") -> None:
-        self.path = state_dir / (str(stick) if stick is not None else "unmarked")
+        self.stick = state_dir / (str(stick) if stick is not None else "unmarked")
+        self.path = self.stick
         if format != "engine":
             self.path /= format
         self.path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -69,6 +69,14 @@ class StickState:
 
     def record(self, record: str, files: Mapping[str, str | tuple[str | None, str]]) -> None:
         _write(self.path / record, json.dumps({"files": dict(files)}).encode())
+
+    def audio_index(self) -> dict[str, str]:
+        """Stick paths by SHA-256 of the audio verified on this stick, across every format."""
+        index: dict[str, str] = {}
+        for record in (*self.stick.glob("audio.json"), *self.stick.glob("*/audio.json")):
+            files = cast(dict[str, str], json.loads(record.read_text())["files"])
+            index.update({digest: name for name, digest in files.items()})
+        return index
 
     def accept(self, sha256: str) -> None:
         """Allow the next push to replace this stick database, whose edits were reviewed."""
@@ -144,7 +152,7 @@ def push(
     confirm: Callable[[PushResult], bool] | None = None,
     progress: Callable[[str, int, int], None] | None = None,
     register: Callable[[], StickState] | None = None,
-    hash_audio: Callable[[SFTPClient, tuple[str, ...]], Mapping[str, str]] | None = None,
+    hash_files: Callable[[SFTPClient, tuple[str, ...]], Mapping[str, str]] | None = None,
 ) -> PushResult:
     """``reviewed`` is the SHA-256 of a stick database that may be replaced although it is
     not the one this tool installed."""
@@ -195,44 +203,53 @@ def push(
     digests = saved if saved is not None else {} if rescan else state.hashes(audio_cache)
     to_hash = tuple(name for name in media if name not in digests) if saved is None else ()
     if to_hash:
-        digests.update((hash_audio or remote_audio_hashes)(sftp, to_hash))
+        digests.update((hash_files or remote_hashes)(sftp, to_hash))
     digests = {name: digests[name] for name in media if name in digests}
     missing = sum(name not in digests for name in media)
     changed = sum(name in digests and digests[name] != desired[name] for name in media)
     reused = len(media) - missing - changed
+    index = state.audio_index() | {digest: name for name, digest in digests.items()}
+    # Audio another format already holds is copied on the stick instead of sent again.
+    copies = {
+        name: index[desired[name]]
+        for name in media
+        if digests.get(name) != desired[name] and index.get(desired[name], name) != name
+    }
     assets = sorted(
         name
         for name, entry in generation.files.items()
         if name not in generation.activation
+        and name not in copies
         and (
             digests.get(name) != desired[name]
             if entry.source is not None
             else previous.get(name) != desired[name] or name in pending
         )
     )
-    for name in tuple(assets):
-        if not name.startswith("PIONEER/USBANLZ/"):
+    analysis = tuple(name for name in assets if name.startswith("PIONEER/USBANLZ/"))
+    found = (hash_files or remote_hashes)(sftp, analysis) if analysis else {}
+    for name in (*assets, *copies):
+        if name not in analysis:
             switching[name] = (previous.get(name), desired[name])
             continue
-        digest = (
-            None if _mode(sftp, name) is None else hashlib.sha256(_read(sftp, name)).hexdigest()
-        )
+        digest = found.get(name)
         if digest not in (None, previous.get(name), desired[name], *pending.get(name, ())):
             raise DeliveryError(f"Pioneer analysis has changed on the stick: {name}")
         if digest == desired[name]:
             assets.remove(name)
         switching[name] = (digest, desired[name])
 
-    changes = (*assets, *databases)
-    size = sum(generation.files[name].size for name in changes)
-    result = PushResult(changes, size, apply and bool(changes), reused, missing, changed)
+    changes = (*assets, *copies, *databases)
+    size = sum(generation.files[name].size for name in (*assets, *databases))
+    counts = (reused, missing, changed, len(copies))
+    result = PushResult(changes, size, apply and bool(changes), *counts)
     if not apply:
         if media:
             _write(scan, json.dumps({key: digests}).encode())
         return result
     if confirm is not None:
         if not confirm(result):
-            return PushResult(changes, size, False, reused, missing, changed)
+            return PushResult(changes, size, False, *counts)
         for name in generation.activation:
             actual = (
                 None if _mode(sftp, name) is None else hashlib.sha256(_read(sftp, name)).hexdigest()
@@ -252,6 +269,10 @@ def push(
         _check_replace(sftp, generation.activation[0], made)
         # SFTP renames are atomic individually, not as a group.
         state.record("pending.json", switching)
+        if copies:
+            if progress is not None:
+                progress("Copying audio on the stick", 0, size)
+            assets += _copy_on_stick(sftp, {name: (copies[name], desired[name]) for name in copies})
         sent = 0
         for name in assets:
             if progress is not None:
@@ -293,33 +314,57 @@ def _upload(sftp: SFTPClient, source: Path, name: str, sha256: str) -> None:
             sftp.remove(temp)
 
 
-def remote_audio_hashes(sftp: SFTPClient, names: tuple[str, ...]) -> dict[str, str]:
-    root = sftp.getcwd()
-    assert root is not None
+def remote_hashes(sftp: SFTPClient, names: tuple[str, ...]) -> dict[str, str]:
+    """SHA-256 of stick files, hashed on the device in one command; absent files are omitted."""
+    command = (
+        "command -v sha256sum >/dev/null || exit 1; "
+        'while IFS= read -r path; do if [ -e "$path" ]; then '
+        '[ -f "$path" ] && sha256sum < "$path" || exit 1; '
+        "else echo -; fi; done"
+    )
+    rows = _remote_command(sftp, command, _paths(sftp, names)).splitlines()
+    if len(rows) != len(names):
+        raise DeliveryError("Unexpected number of stick file hashes")
     hashes: dict[str, str] = {}
-    for batch in batched(names, 32):
-        paths = shlex.join([str(PurePosixPath(root) / name) for name in batch])
-        command = (
-            "command -v sha256sum >/dev/null || exit 1; "
-            f"for path in {paths}; do "
-            'if [ -e "$path" ]; then '
-            '[ -f "$path" ] && sha256sum < "$path" || exit 1; '
-            "else printf '%s\\n' -; fi; done"
-        )
-        rows = _remote_command(sftp, command).splitlines()
-        if len(rows) != len(batch):
-            raise DeliveryError("Unexpected number of stick audio hashes")
-        for name, row in zip(batch, rows, strict=True):
-            if row == "-":
-                continue
-            match = re.fullmatch(r"([0-9a-f]{64})\s+-", row)
-            if match is None:
-                raise DeliveryError(f"Invalid stick audio hash for {name}")
-            hashes[name] = match[1]
+    for name, row in zip(names, rows, strict=True):
+        if row == "-":
+            continue
+        match = re.fullmatch(r"([0-9a-f]{64})\s+-", row)
+        if match is None:
+            raise DeliveryError(f"Invalid stick file hash for {name}")
+        hashes[name] = match[1]
     return hashes
 
 
-def _remote_command(sftp: SFTPClient, command: str) -> str:
+def _copy_on_stick(sftp: SFTPClient, copies: Mapping[str, tuple[str, str]]) -> list[str]:
+    """Copy, verify and rename each target from its stick source; return targets that failed."""
+    names = tuple(copies)
+    stdin = b""
+    for name in names:
+        source, digest = copies[name]
+        temp = str(PurePosixPath(name).with_name(f".playlist-sync-{digest[:32]}.part"))
+        stdin += _paths(sftp, (source, temp, name)) + f"{digest}\n".encode()
+    command = (
+        "while IFS= read -r src && IFS= read -r tmp && IFS= read -r dst && IFS= read -r sum; do "
+        'mkdir -p "${dst%/*}" && cp "$src" "$tmp" && got=$(sha256sum < "$tmp") || exit 1; '
+        'if [ "${got%% *}" = "$sum" ]; then mv -f "$tmp" "$dst" || exit 1; echo ok; '
+        'else rm -f "$tmp"; echo bad; fi; done'
+    )
+    status = _remote_command(sftp, command, stdin).splitlines()
+    if len(status) != len(names) or set(status) - {"ok", "bad"}:
+        raise DeliveryError("Unexpected result from copying audio on the stick")
+    return [name for name, row in zip(names, status, strict=True) if row == "bad"]
+
+
+def _paths(sftp: SFTPClient, names: tuple[str, ...]) -> bytes:
+    root = sftp.getcwd()
+    assert root is not None
+    if any("\n" in name for name in names):
+        raise DeliveryError("Stick paths cannot contain newlines")
+    return "".join(f"{PurePosixPath(root) / name}\n" for name in names).encode()
+
+
+def _remote_command(sftp: SFTPClient, command: str, stdin: bytes) -> str:
     sftp_channel = sftp.get_channel()
     assert sftp_channel is not None
     transport = sftp_channel.get_transport()
@@ -327,10 +372,12 @@ def _remote_command(sftp: SFTPClient, command: str) -> str:
         channel.settimeout(120)
         channel.set_combine_stderr(True)
         channel.exec_command(command)
+        channel.sendall(stdin)
+        channel.shutdown_write()
         with channel.makefile("rb") as output:
             result = output.read().decode(errors="replace")
         if channel.recv_exit_status() != 0:
-            raise DeliveryError(f"Could not hash stick audio over SSH: {result.strip()}")
+            raise DeliveryError(f"Stick command failed over SSH: {result.strip()}")
         return result
 
 

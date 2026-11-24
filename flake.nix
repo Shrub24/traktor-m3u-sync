@@ -351,14 +351,11 @@
                 mkdir bin
                 printf '#!/bin/sh\nexit 0\n' > bin/systemctl
                 chmod +x bin/systemctl
-                if ! PATH="$PWD/bin:$PATH" traktor-m3u-sync refresh --config "$refresh_config" > loader.out 2>&1; then
-                  case "$(< loader.out)" in
-                    *'ERROR code=config_error'*)
-                      echo "FAIL: packaged CLI rejected generated refresh config"
-                      cat loader.out
-                      exit 1
-                      ;;
-                  esac
+                if ! PATH="$PWD/bin:$PATH" traktor-m3u-sync refresh --config "$refresh_config" > loader.out 2>&1 \
+                  && grep -q '^ERROR code=config_error' loader.out; then
+                  echo "FAIL: packaged CLI rejected generated refresh config"
+                  cat loader.out
+                  exit 1
                 fi
 
                 usb_config=$(echo '${usbPush.serviceConfig.ExecStart}' | sed 's/.*"--config" "\([^"]*\)".*/\1/')
